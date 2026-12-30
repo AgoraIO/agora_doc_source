@@ -220,18 +220,26 @@ class DitamapReorganizer:
         
         return True, None
     
-    def extract_apis_by_parent_class(self) -> Dict[str, List[str]]:
+    def extract_apis_by_parent_class(self, only_keys: Optional[Set[str]] = None) -> Dict[str, List[str]]:
         """
         Group APIs by parent_class
-        
+
+        Args:
+            only_keys: If given, include only these API keys (for example, the keys
+                listed in the input ditamap) instead of every key name_groups has
+                for this platform
+
         Returns:
             Dictionary mapping parent_class to list of API keys
         """
         apis_by_class = defaultdict(list)
-        
+
         for api_key, api_info in self.api_data.items():
             # Check if this platform supports this API
             if self.platform not in api_info:
+                continue
+
+            if only_keys is not None and api_key not in only_keys:
                 continue
             
             # Get parent_class
@@ -248,14 +256,21 @@ class DitamapReorganizer:
         
         return dict(apis_by_class)
     
-    def reorganize_ditamap(self, input_path: str):
+    def reorganize_ditamap(self, input_path: str, output_path: Optional[str] = None,
+                           keys_from_map: bool = False, append_unlisted_classes: bool = False):
         """
         Reorganize the ditamap file
-        
+
         Args:
             input_path: Path to the input ditamap file
+            output_path: Path to write the result to (default: overwrite input_path)
+            keys_from_map: Include only the API keys listed in the input ditamap,
+                using name_groups only for their parent classes
+            append_unlisted_classes: Append parent classes that are not in
+                PARENT_CLASS_ORDER instead of dropping them
         """
         input_path = Path(input_path)
+        output_path = Path(output_path) if output_path else input_path
         
         # Read original file content to preserve XML declaration and DOCTYPE
         with open(input_path, 'r', encoding='utf-8') as f:
@@ -318,7 +333,8 @@ class DitamapReorganizer:
                             break
         
         # Get APIs grouped by parent_class
-        apis_by_class = self.extract_apis_by_parent_class()
+        only_keys = self.extract_keys_from_ditamap(str(input_path)) if keys_from_map else None
+        apis_by_class = self.extract_apis_by_parent_class(only_keys)
         
         # Create new topichead for API classification
         # Use deep copy to avoid modifying original elements
@@ -336,8 +352,20 @@ class DitamapReorganizer:
         if overview_ref is not None:
             new_topichead.append(etree.fromstring(etree.tostring(overview_ref)))
         
-        # Add parent_classes in predefined order
-        for parent_class in PARENT_CLASS_ORDER:
+        # Add parent_classes in predefined order. Classes not in the predefined
+        # order are dropped (with their APIs) unless append_unlisted_classes is
+        # set, in which case they are appended alphabetically.
+        unordered_classes = sorted(c for c in apis_by_class if c not in PARENT_CLASS_ORDER)
+        if unordered_classes and append_unlisted_classes:
+            print(f"Warning: {len(unordered_classes)} parent classes not in PARENT_CLASS_ORDER, "
+                  f"appended alphabetically after the ordered classes: {unordered_classes}")
+        elif unordered_classes:
+            dropped = sum(len(apis_by_class[c]) for c in unordered_classes)
+            print(f"Warning: {len(unordered_classes)} parent classes not in PARENT_CLASS_ORDER, "
+                  f"so their {dropped} APIs are NOT in the output (use --append-unlisted-classes "
+                  f"to include them): {unordered_classes}")
+            unordered_classes = []
+        for parent_class in PARENT_CLASS_ORDER + unordered_classes:
             if parent_class not in apis_by_class:
                 continue
             
@@ -394,25 +422,29 @@ class DitamapReorganizer:
         final_xml = f'{xml_declaration}\n{doctype}\n{xml_string}'
         
         # Write to file
-        with open(input_path, 'w', encoding='utf-8') as f:
+        with open(output_path, 'w', encoding='utf-8') as f:
             f.write(final_xml)
 
 
-def get_ditamap_path(platform: str) -> Path:
+DEFAULT_BASE_PATH = 'en-US/dita/RTC-AIDOC-FRAMEWORK'
+
+
+def get_ditamap_path(platform: str, base_path: str = DEFAULT_BASE_PATH) -> Path:
     """
     Generate ditamap file path based on platform name
-    
+
     Args:
         platform: Platform name (e.g., 'electron')
-        
+        base_path: Directory that contains the RTC_NG_API_{Platform}.ditamap files
+
     Returns:
         Path to the ditamap file
     """
     # Capitalize first letter of platform name
     platform_capitalized = platform[0].upper() + platform[1:] if platform else platform
-    
+
     # Build file path
-    base_path = Path('en-US/dita/RTC-AIDOC-FRAMEWORK')
+    base_path = Path(base_path)
     filename = f'RTC_NG_API_{platform_capitalized}.ditamap'
     
     return base_path / filename
@@ -435,18 +467,46 @@ def main():
         default='scripts/reorg-ditamap/name_groups_framework.json',
         help='Path to name_groups file (default: scripts/reorg-ditamap/name_groups_framework.json)'
     )
-    
+    parser.add_argument(
+        '--base-path',
+        type=str,
+        default=DEFAULT_BASE_PATH,
+        help=f'Directory containing the RTC_NG_API_{{Platform}}.ditamap files (default: {DEFAULT_BASE_PATH}). '
+             'Use en-US/dita/RTC-AIDOC with scripts/reorg-ditamap/name_groups.json for native platforms.'
+    )
+    parser.add_argument(
+        '--output',
+        type=str,
+        help='Write the result to this file instead of overwriting the input. Only valid with a single platform. '
+             'Keep it in the same directory as the input so relative hrefs still resolve.'
+    )
+    parser.add_argument(
+        '--keys-from-map',
+        action='store_true',
+        help='Include only the API keys listed in the input ditamap, instead of every key in name_groups for '
+             'the platform. Use this when name_groups is not a curated list, such as name_groups.json for native.'
+    )
+    parser.add_argument(
+        '--append-unlisted-classes',
+        action='store_true',
+        help='Append parent classes that are not in PARENT_CLASS_ORDER (alphabetically, after the listed '
+             'classes) instead of dropping them and their APIs from the output.'
+    )
+
     args = parser.parse_args()
-    
+
     # Parse platform list
     platforms = [p.strip() for p in args.platform.split(',')]
-    
+
+    if args.output and len(platforms) > 1:
+        parser.error('--output can only be used with a single platform')
+
     # Process each platform
     for platform in platforms:
         print(f"\nProcessing platform: {platform}")
-        
+
         # Generate file path
-        ditamap_path = get_ditamap_path(platform)
+        ditamap_path = get_ditamap_path(platform, args.base_path)
         
         if not ditamap_path.exists():
             print(f"Error: File not found: {ditamap_path}")
@@ -471,8 +531,9 @@ def main():
             
             # Perform reorganization
             print("Starting reorganization...")
-            reorganizer.reorganize_ditamap(str(ditamap_path))
-            print(f"Completed: {platform}")
+            reorganizer.reorganize_ditamap(str(ditamap_path), args.output, args.keys_from_map,
+                                           args.append_unlisted_classes)
+            print(f"Completed: {platform}" + (f" -> {args.output}" if args.output else ""))
             
         except Exception as e:
             print(f"Error: Failed to process platform {platform}: {e}")
